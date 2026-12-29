@@ -38,6 +38,12 @@ from math import isinf,isnan,sqrt
 from html import escape
 from numbers import Number
 
+def _t_variance_factor(dof):
+    # Convert a Student's t scale matrix to its covariance matrix.
+    if dof.value <= 2:
+        raise ValueError('a finite variance requires more than two degrees of freedom')
+    return dof.value/(dof.value-2)
+
 def _bop(f,npf,s,b):    
     if isinstance(b,nummy):
         f._dist = Distribution.apply(npf,s._dist,b._dist)
@@ -488,21 +494,16 @@ class nummy(ummy):
             # a MultivariateElement is passed the the nummy initializer in 
             # case it is tried outside create and the .ref is not set up
             # correctly.
-            u = x.u()
-            nd = len(u)
-            if hasattr(x,'dof'):
-                if nummy._bayesian:
-                    dof = [float('inf')]*nd
-                    for i,uu in u:
-                        u[i] *= np.sqrt(x.dof[i]/(x.dof[i]-2))
-                else:
-                    dof = DoF(x.dof)
-            else:
+            dof = getattr(x,'DoF',getattr(x,'dof',_DoF_inf))
+            if not isinstance(dof,DoF):
+                dof = DoF(dof)
+            cov = x.cov
+            if nummy._bayesian and not isinf(dof.value):
+                cov = np.asarray(cov)*_t_variance_factor(dof)
                 dof = _DoF_inf
-            
-            ret = super(nummy,cls).create(x.x(),u=u,dof=dof,utype=utype,
-                                          covariance_matrix=x.cov)
-                   
+            ret = super(nummy,cls).create(x.x(),dof=dof,utype=utype,
+                                          covariance_matrix=cov)
+
             for i,r in enumerate(ret):
                 r._dist = x[i]
                 r.name = name[i]
@@ -532,6 +533,27 @@ class nummy(ummy):
         ret = super(nummy,cls).create(x,u=u,dof=dof,utype=utype,
                                       correlation_matrix=correlation_matrix,
                                       covariance_matrix=covariance_matrix)
+        if correlation_matrix is not None or covariance_matrix is not None:
+            from .miscdistributions import MultiNormalDist,MultiTDist
+
+            # Draw all components together, using the same standard uncertainties
+            # as the first-order calculation (u may be zero for covariance input).
+            if covariance_matrix is None:
+                std = [float(r.u) for r in ret]
+                cov = np.asarray(correlation_matrix,dtype=float)*np.outer(std,std)
+            else:
+                cov = np.asarray(covariance_matrix,dtype=float)
+            if isinf(dof.value):
+                joint = MultiNormalDist(x,cov)
+            else:
+                if nummy._bayesian:
+                    cov = cov/_t_variance_factor(dof)
+                joint = MultiTDist(x,cov,dof)
+            for i,r in enumerate(ret):
+                r.name = name[i]
+                r._dist = joint[i]
+            return ret
+
         for i,r in enumerate(ret):
             r.name = name[i]
             dofi = r.dof
