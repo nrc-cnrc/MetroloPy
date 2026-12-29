@@ -23,7 +23,62 @@
 import metrolopy as uc
 import numpy as np
 import unittest
+from unittest.mock import patch
+from metrolopy.distributions import Distribution
+from metrolopy.dof import DoF
+from metrolopy.miscdistributions import MultiTDist
 import scipy.stats as stats
+
+class TestCorrelatedCreation(unittest.TestCase):
+    cov = [[0.04, 0.02], [0.02, 0.09]]
+    corr = [[1, 1/3], [1/3, 1]]
+
+    def setUp(self):
+        self.addCleanup(setattr, uc.gummy, 'bayesian', uc.gummy.bayesian)
+        uc.gummy.bayesian = False
+
+    def test_simulated_covariance(self):
+        for kwargs in [dict(covariance_matrix=self.cov),
+                       dict(u=[0.2, 0.3], correlation_matrix=self.corr)]:
+            with self.subTest(kwargs=kwargs):
+                values = uc.gummy.create([1., 2.], **kwargs)
+                with patch.object(Distribution, '_random_rng', np.random.default_rng(42)):
+                    uc.gummy.simulate(values, n=50000)
+                np.testing.assert_allclose(uc.gummy.covariance_matrix_sim(values),
+                                           self.cov, rtol=0.05)
+
+    def test_shared_finite_dof(self):
+        a,b = uc.gummy.create([1., 2.], u=[0.2, 0.3], dof=DoF(9),
+                              correlation_matrix=self.corr)
+        self.assertIsInstance(a.distribution.parent, MultiTDist)
+        self.assertIs(a.distribution.parent, b.distribution.parent)
+        np.testing.assert_allclose(a.distribution.parent.cov, self.cov)
+        uc.gummy.simulate([a,b], n=100)
+        self.assertGreater(a.usim, 0)
+        self.assertGreater(b.usim, 0)
+
+    def test_explicit_multivariate_t_keeps_dof(self):
+        values = uc.gummy.create(MultiTDist([1., 2.], self.cov, 9))
+        self.assertEqual([v.dof for v in values], [9, 9])
+
+
+    def test_fit_keeps_parameter_uncertainties(self):
+        fit = uc.PolyFit([0, 1, 2, 3, 4], [0.1, 2.1, 3.0, 5.5, 16.2], deg=1)
+        values = list(fit.p) + [fit.ypred(1.5)]
+        uc.gummy.simulate(values, n=100)
+        self.assertTrue(all(v.usim > 0 for v in values))
+
+    def test_bayesian_t_scale(self):
+        uc.gummy.bayesian = True
+        values = uc.gummy.create([1., 2.], covariance_matrix=self.cov, dof=DoF(9))
+        joint = values[0].distribution.parent
+        np.testing.assert_allclose(joint.cov, np.asarray(self.cov)*(7/9))
+        restored = uc.gummy.create(joint)
+        np.testing.assert_allclose(uc.gummy.covariance_matrix(restored), self.cov)
+        self.assertTrue(all(np.isinf(v.dof) for v in restored))
+        with self.assertRaisesRegex(ValueError, 'finite variance'):
+            uc.gummy.create([1., 2.], covariance_matrix=self.cov, dof=DoF(2))
+
 
 class TestDist(unittest.TestCase):
     def tstdist(self,mdist,sdist,params,perm=None,fperm=None,n=10000,prnt=False,ch_u=True,uabs=False,sfix=None,fix=None,p0=None,ch_x=True):
